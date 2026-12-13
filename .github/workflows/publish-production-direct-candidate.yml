@@ -1,0 +1,358 @@
+name: Publish Production Direct Candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_revision:
+        description: Exact reviewed production-candidate main commit to publish
+        required: true
+        type: string
+
+concurrency:
+  group: publish-production-direct-candidate
+  cancel-in-progress: false
+
+env:
+  FLEET_MANIFEST_SHA256: d9bd479e29eb0aa2e5da7e8065709aa1e0d29f2b018d5951ee213c66bfbb221b
+
+jobs:
+  identify:
+    name: Verify pinned source and tag availability
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.identity.outputs.tag }}
+      repository: ${{ steps.identity.outputs.repository }}
+      image: ${{ steps.identity.outputs.image }}
+      build_date: ${{ steps.identity.outputs.build_date }}
+      exists: ${{ steps.availability.outputs.exists }}
+      digest: ${{ steps.availability.outputs.digest }}
+
+    steps:
+      # Checkout the dispatch ref (main HEAD): a bare SHA cannot be
+      # fetched at depth=1, and the identity step below already requires
+      # HEAD to equal source_revision == origin/main.
+      - uses: actions/checkout@v7
+
+      - name: Verify exact reviewed main source
+        id: identity
+        shell: bash
+        env:
+          SOURCE_REVISION: ${{ inputs.source_revision }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "$SOURCE_REVISION"
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_REVISION"
+          test "$(sha256sum deploy/fleet/fleet-desired-state-v1.json | cut -d' ' -f1)" = "$FLEET_MANIFEST_SHA256"
+          tag="production-direct-candidate-${SOURCE_REVISION:0:12}"
+          repository="ghcr.io/${GITHUB_REPOSITORY}"
+          image="${repository}:${tag}"
+          {
+            echo "tag=$tag"
+            echo "repository=$repository"
+            echo "image=$image"
+            echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install registry verifier
+        run: |
+          sudo apt-get update >/dev/null
+          sudo apt-get install -y --no-install-recommends skopeo >/dev/null
+
+      - name: Require absent or exact matching non-moving tag
+        id: availability
+        shell: bash
+        env:
+          IMAGE: ${{ steps.identity.outputs.image }}
+          SOURCE_REVISION: ${{ inputs.source_revision }}
+        run: |
+          set -euo pipefail
+          set +e
+          skopeo inspect --raw "docker://${IMAGE}" > existing-index.json 2> inspect.stderr
+          rc=$?
+          set -e
+          if [[ $rc -eq 0 ]]; then
+            digest="sha256:$(sha256sum existing-index.json | cut -d' ' -f1)"
+            skopeo inspect --raw --config "docker://${IMAGE}" > existing-config.json
+            test "$(jq -er '.config.Labels["org.opencontainers.image.revision"]' existing-config.json)" = "$SOURCE_REVISION"
+            test "$(jq -er '.config.Labels["io.cfwarp.fleet-desired-state.sha256"]' existing-config.json)" = "$FLEET_MANIFEST_SHA256"
+            {
+              echo "exists=true"
+              echo "digest=$digest"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! grep -Eqi 'manifest unknown|name unknown' inspect.stderr; then
+            cat inspect.stderr >&2
+            echo "::error::registry lookup failed without an authoritative not-found result"
+            exit 2
+          fi
+          echo "exists=false" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: identify
+    if: ${{ needs.identify.outputs.exists != 'true' }}
+    name: Build candidate (${{ matrix.target.arch }})
+    runs-on: ${{ matrix.target.runner }}
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          # Native runners only: a QEMU arm64 build of the Rust image
+          # takes hours; ubuntu-slim runs containerless without dockerd.
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-26.04-arm
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and publish one platform
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.target.platform }}
+          outputs: type=image,name=${{ needs.identify.outputs.repository }},push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ inputs.source_revision }}
+            org.opencontainers.image.version=${{ needs.identify.outputs.tag }}
+            io.cfwarp.candidate-scope=production-direct-runtime
+            io.cfwarp.fleet-desired-state.sha256=${{ env.FLEET_MANIFEST_SHA256 }}
+          build-args: |
+            VERSION=${{ needs.identify.outputs.tag }}
+            COMMIT=${{ inputs.source_revision }}
+            BUILD_DATE=${{ needs.identify.outputs.build_date }}
+          provenance: mode=max
+          sbom: false
+          cache-from: type=gha,scope=production-direct-candidate-${{ matrix.target.arch }}
+          cache-to: type=gha,mode=max,scope=production-direct-candidate-${{ matrix.target.arch }}
+
+      - name: Export image digest artifact
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          test -n "${DIGEST}"
+          mkdir -p /tmp/digests
+          printf '%s' "${DIGEST}" > "/tmp/digests/${{ matrix.target.arch }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.target.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  assemble:
+    needs: [identify, build]
+    if: ${{ needs.identify.outputs.exists != 'true' }}
+    name: Assemble non-moving multi-arch index
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.assemble.outputs.digest }}
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digests-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install registry client
+        run: |
+          sudo apt-get update >/dev/null
+          sudo apt-get install -y --no-install-recommends skopeo >/dev/null
+
+      - name: Assemble and push the index
+        id: assemble
+        shell: bash
+        env:
+          REPOSITORY: ${{ needs.identify.outputs.repository }}
+          IMAGE: ${{ needs.identify.outputs.image }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          repo_path="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          bearer="$(curl -fsSL -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
+            "https://ghcr.io/token?scope=repository:${repo_path}:pull,push" | jq -er '.token')"
+          manifests='[]'
+          for architecture in amd64 arm64; do
+            child="$(cat "/tmp/digests/${architecture}")"
+            [[ "$child" =~ ^sha256:[0-9a-f]{64}$ ]]
+            # The registry must already hold exactly these bytes.
+            skopeo inspect --raw "docker://${REPOSITORY}@${child}" > "child-${architecture}.json"
+            test "$(sha256sum "child-${architecture}.json" | cut -d' ' -f1)" = "${child#sha256:}"
+            child_size="$(wc -c < "child-${architecture}.json")"
+            manifests="$(jq --arg d "$child" --argjson s "$child_size" --arg a "$architecture" \
+              '. + [{mediaType:"application/vnd.oci.image.manifest.v1+json",digest:$d,size:$s,platform:{os:"linux",architecture:$a}}]' <<< "$manifests")"
+
+            # Locate the child-bound provenance attestation pushed as an
+            # OCI referrer (GHCR), with the tag-scheme as a fallback.
+            att=""
+            if curl -fsSL -H "Authorization: Bearer ${bearer}" -H 'Accept: application/vnd.oci.image.index.v1+json' \
+                "https://ghcr.io/v2/${repo_path}/referrers/${child}" > "referrers-${architecture}.json" 2>/dev/null; then
+              att="$(jq -r --arg child "$child" \
+                '[.manifests[]? | select(.annotations["vnd.docker.reference.type"]=="attestation-manifest" and .annotations["vnd.docker.reference.digest"]==$child) | .digest] | .[0] // empty' \
+                "referrers-${architecture}.json")"
+            fi
+            if [[ -z "$att" ]]; then
+              att="$(skopeo inspect --raw "docker://${REPOSITORY}:sha256-${child#sha256:}.att" | sha256sum | cut -d' ' -f1)"
+              att="sha256:${att}"
+            fi
+            [[ "$att" =~ ^sha256:[0-9a-f]{64}$ ]]
+            skopeo inspect --raw "docker://${REPOSITORY}@${att}" > "attestation-${architecture}.json"
+            test "$(sha256sum "attestation-${architecture}.json" | cut -d' ' -f1)" = "${att#sha256:}"
+            att_size="$(wc -c < "attestation-${architecture}.json")"
+            manifests="$(jq --arg d "$att" --argjson s "$att_size" --arg child "$child" \
+              '. + [{mediaType:"application/vnd.oci.image.manifest.v1+json",digest:$d,size:$s,platform:{os:"unknown",architecture:"unknown"},annotations:{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":$child}}]' <<< "$manifests")"
+          done
+          jq -n --argjson manifests "$manifests" \
+            '{schemaVersion:2,mediaType:"application/vnd.oci.image.index.v1+json",manifests:$manifests}' > index.json
+
+          tag="${IMAGE##*:}"
+          curl -fsSL -u "${GITHUB_ACTOR}:${GH_TOKEN}" -X PUT \
+            -H 'Content-Type: application/vnd.oci.image.index.v1+json' \
+            --data-binary @index.json \
+            "https://ghcr.io/v2/${repo_path}/manifests/${tag}"
+
+          # The pushed tag must resolve to byte-identical content.
+          skopeo inspect --raw "docker://${IMAGE}" > published-index.json
+          cmp index.json published-index.json
+          echo "digest=sha256:$(sha256sum index.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: [identify, assemble]
+    if: ${{ always() && needs.identify.result == 'success' }}
+    name: Verify immutable candidate graph
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install registry verifier
+        run: |
+          sudo apt-get update >/dev/null
+          sudo apt-get install -y --no-install-recommends skopeo >/dev/null
+
+      - name: Resolve immutable index
+        id: published
+        shell: bash
+        env:
+          EXISTING_DIGEST: ${{ needs.identify.outputs.digest }}
+          BUILD_DIGEST: ${{ needs.assemble.outputs.digest }}
+        run: |
+          set -euo pipefail
+          digest="${EXISTING_DIGEST:-${BUILD_DIGEST:-}}"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Verify immutable graph and repeated pull addressability
+        shell: bash
+        env:
+          IMAGE: ${{ needs.identify.outputs.image }}
+          REPOSITORY: ${{ needs.identify.outputs.repository }}
+          INDEX_DIGEST: ${{ steps.published.outputs.digest }}
+          SOURCE_REVISION: ${{ inputs.source_revision }}
+        run: |
+          set -euo pipefail
+          [[ "$INDEX_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          for attempt in 1 2; do
+            skopeo inspect --raw "docker://${REPOSITORY}@${INDEX_DIGEST}" > "index-${attempt}.json"
+            test "$(sha256sum "index-${attempt}.json" | cut -d' ' -f1)" = "${INDEX_DIGEST#sha256:}"
+            for architecture in amd64 arm64; do
+              rm -rf "pull-${architecture}-${attempt}"
+              skopeo copy --override-os linux --override-arch "$architecture" "docker://${REPOSITORY}@${INDEX_DIGEST}" "dir:pull-${architecture}-${attempt}" >/dev/null
+            done
+            sleep 5
+          done
+          cmp index-1.json index-2.json
+          test "$(skopeo inspect --format '{{.Digest}}' "docker://${IMAGE}")" = "$INDEX_DIGEST"
+          test "$(jq -c '[.manifests[] | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest") | [.platform.os, .platform.architecture]] | sort' index-1.json)" = '[["linux","amd64"],["linux","arm64"]]'
+          jq -n '{}' > platforms.json
+          for architecture in amd64 arm64; do
+            child="$(jq -er --arg architecture "$architecture" '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $architecture and (.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest") | .digest] | if length == 1 then .[0] else error("expected exactly one linux runtime child") end' index-1.json)"
+            skopeo inspect --raw "docker://${REPOSITORY}@${child}" > "child-${architecture}.json"
+            test "$(sha256sum "child-${architecture}.json" | cut -d' ' -f1)" = "${child#sha256:}"
+            config="$(jq -er '.config.digest' "child-${architecture}.json")"
+            skopeo inspect --raw --config "docker://${REPOSITORY}@${child}" > "config-${architecture}.json"
+            test "$(sha256sum "config-${architecture}.json" | cut -d' ' -f1)" = "${config#sha256:}"
+            test "$(jq -er '.config.Labels["org.opencontainers.image.revision"]' "config-${architecture}.json")" = "$SOURCE_REVISION"
+            test "$(jq -er '.config.Labels["io.cfwarp.fleet-desired-state.sha256"]' "config-${architecture}.json")" = "$FLEET_MANIFEST_SHA256"
+            test "$(jq -er '.architecture' "config-${architecture}.json")" = "$architecture"
+            test "$(jq -er '.os' "config-${architecture}.json")" = linux
+            attestation="$(jq -er --arg child "$child" '[.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $child) | .digest] | if length == 1 then .[0] else error("expected one child-bound provenance descriptor") end' index-1.json)"
+            skopeo inspect --raw "docker://${REPOSITORY}@${attestation}" > "attestation-${architecture}.json"
+            rm -rf "attestation-pull-${architecture}"
+            skopeo copy "docker://${REPOSITORY}@${attestation}" "dir:attestation-pull-${architecture}" >/dev/null
+            statement="$(jq -er '[.layers[] | select(.mediaType == "application/vnd.in-toto+json" and (.annotations["in-toto.io/predicate-type"] // "" | startswith("https://slsa.dev/provenance/"))) | .digest] | if length == 1 then .[0] else error("expected one SLSA provenance layer") end' "attestation-${architecture}.json")"
+            statement_path="attestation-pull-${architecture}/${statement#sha256:}"
+            test -f "$statement_path"
+            python3 scripts/verify-direct-candidate-provenance.py --index index-1.json --attestation "attestation-${architecture}.json" --statement "$statement_path" --child "$child" --source "$SOURCE_REVISION"
+            cp "$statement_path" "provenance-${architecture}.json"
+            jq --arg architecture "$architecture" --arg child "$child" --arg config "$config" '. + {($architecture): {platform:("linux/" + $architecture), platform_child_digest:$child, config_digest:$config}}' platforms.json > platforms.next.json
+            mv platforms.next.json platforms.json
+          done
+          jq -n --arg image "$IMAGE" --arg index "$INDEX_DIGEST" --arg source "$SOURCE_REVISION" --arg fleet_manifest_sha256 "$FLEET_MANIFEST_SHA256" --slurpfile platforms platforms.json \
+            '{schema_version:1,image:$image,index_digest:$index,source_revision:$source,fleet_manifest_sha256:$fleet_manifest_sha256,platforms:$platforms[0],scope:"production-direct-runtime",qualification:"candidate"}' > production-direct-candidate.json
+          cat production-direct-candidate.json >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: production-direct-candidate-identity
+          path: |
+            production-direct-candidate.json
+            platforms.json
+            index-1.json
+            child-*.json
+            config-*.json
+            attestation-*.json
+            provenance-*.json
+          if-no-files-found: error
+          retention-days: 30
