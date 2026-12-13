@@ -211,38 +211,24 @@ jobs:
         run: |
           set -euo pipefail
           repo_path="$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          bearer="$(curl -fsSL -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
-            "https://ghcr.io/token?scope=repository:${repo_path}:pull,push" | jq -er '.token')"
           manifests='[]'
           for architecture in amd64 arm64; do
-            child="$(cat "/tmp/digests/${architecture}")"
-            [[ "$child" =~ ^sha256:[0-9a-f]{64}$ ]]
-            # The registry must already hold exactly these bytes.
-            skopeo inspect --raw "docker://${REPOSITORY}@${child}" > "child-${architecture}.json"
-            test "$(sha256sum "child-${architecture}.json" | cut -d' ' -f1)" = "${child#sha256:}"
-            child_size="$(wc -c < "child-${architecture}.json")"
-            manifests="$(jq --arg d "$child" --argjson s "$child_size" --arg a "$architecture" \
-              '. + [{mediaType:"application/vnd.oci.image.manifest.v1+json",digest:$d,size:$s,platform:{os:"linux",architecture:$a}}]' <<< "$manifests")"
-
-            # Locate the child-bound provenance attestation pushed as an
-            # OCI referrer (GHCR), with the tag-scheme as a fallback.
-            att=""
-            if curl -fsSL -H "Authorization: Bearer ${bearer}" -H 'Accept: application/vnd.oci.image.index.v1+json' \
-                "https://ghcr.io/v2/${repo_path}/referrers/${child}" > "referrers-${architecture}.json" 2>/dev/null; then
-              att="$(jq -r --arg child "$child" \
-                '[.manifests[]? | select(.annotations["vnd.docker.reference.type"]=="attestation-manifest" and .annotations["vnd.docker.reference.digest"]==$child) | .digest] | .[0] // empty' \
-                "referrers-${architecture}.json")"
-            fi
-            if [[ -z "$att" ]]; then
-              att="$(skopeo inspect --raw "docker://${REPOSITORY}:sha256-${child#sha256:}.att" | sha256sum | cut -d' ' -f1)"
-              att="sha256:${att}"
-            fi
-            [[ "$att" =~ ^sha256:[0-9a-f]{64}$ ]]
-            skopeo inspect --raw "docker://${REPOSITORY}@${att}" > "attestation-${architecture}.json"
-            test "$(sha256sum "attestation-${architecture}.json" | cut -d' ' -f1)" = "${att#sha256:}"
-            att_size="$(wc -c < "attestation-${architecture}.json")"
-            manifests="$(jq --arg d "$att" --argjson s "$att_size" --arg child "$child" \
-              '. + [{mediaType:"application/vnd.oci.image.manifest.v1+json",digest:$d,size:$s,platform:{os:"unknown",architecture:"unknown"},annotations:{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":$child}}]' <<< "$manifests")"
+            # Each push-by-digest platform upload is stored as an OCI index
+            # containing the linux image child and its attestation-manifest
+            # sibling; lift both descriptors verbatim (digest+size+annotations
+            # stay byte-pinned to what buildkit pushed).
+            pkg="$(cat "/tmp/digests/${architecture}")"
+            [[ "$pkg" =~ ^sha256:[0-9a-f]{64}$ ]]
+            skopeo inspect --raw "docker://${REPOSITORY}@${pkg}" > "pkg-${architecture}.json"
+            test "$(sha256sum "pkg-${architecture}.json" | cut -d' ' -f1)" = "${pkg#sha256:}"
+            test "$(jq -er '.mediaType' "pkg-${architecture}.json")" = "application/vnd.oci.image.index.v1+json"
+            child="$(jq -er --arg a "$architecture" \
+              '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a and (.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")] | if length == 1 then .[0] else error("expected exactly one linux child") end' \
+              "pkg-${architecture}.json")"
+            att="$(jq -er --argjson child "$child" \
+              '[.manifests[] | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest" and .annotations["vnd.docker.reference.digest"] == $child.digest)] | if length == 1 then .[0] else error("expected one child-bound attestation") end' \
+              "pkg-${architecture}.json")"
+            manifests="$(jq --argjson c "$child" --argjson a "$att" '. + [$c, $a]' <<< "$manifests")"
           done
           jq -n --argjson manifests "$manifests" \
             '{schemaVersion:2,mediaType:"application/vnd.oci.image.index.v1+json",manifests:$manifests}' > index.json
