@@ -234,7 +234,10 @@ jobs:
             '{schemaVersion:2,mediaType:"application/vnd.oci.image.index.v1+json",manifests:$manifests}' > index.json
 
           tag="${IMAGE##*:}"
-          curl -fsSL -u "${GITHUB_ACTOR}:${GH_TOKEN}" -X PUT \
+          bearer="$(curl -fsSL -u "${GITHUB_ACTOR}:${GH_TOKEN}" \
+            "https://ghcr.io/token?scope=repository:${repo_path}:pull,push" | jq -er '.token')"
+          curl -fsSL -X PUT \
+            -H "Authorization: Bearer ${bearer}" \
             -H 'Content-Type: application/vnd.oci.image.index.v1+json' \
             --data-binary @index.json \
             "https://ghcr.io/v2/${repo_path}/manifests/${tag}"
